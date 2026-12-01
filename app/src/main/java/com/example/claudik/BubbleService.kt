@@ -1,5 +1,5 @@
 package com.example.claudik
-
+ 
 import android.app.*
 import android.content.Context
 import android.content.Intent
@@ -15,7 +15,7 @@ import java.net.HttpURLConnection
 import java.net.URL
 import kotlin.concurrent.thread
 import kotlin.math.abs
-
+ 
 // Лицо Клодика: оранжевый кружок, глаза, улыбка, моргание
 class FaceView(c: Context) : View(c) {
     private val p = Paint(Paint.ANTI_ALIAS_FLAG)
@@ -50,7 +50,7 @@ class FaceView(c: Context) : View(c) {
         c.drawArc(w * .32f, w * .5f, w * .68f, w * .75f, 20f, 140f, false, p)
     }
 }
-
+ 
 class BubbleService : Service() {
     private lateinit var wm: WindowManager
     private var bubble: View? = null
@@ -60,10 +60,10 @@ class BubbleService : Service() {
     private lateinit var scroll: ScrollView
     private val history = JSONArray()
     private val ui = Handler(Looper.getMainLooper())
-
+ 
     private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
     override fun onBind(i: Intent?): IBinder? = null
-
+ 
     override fun onStartCommand(i: Intent?, f: Int, id: Int): Int {
         val nm = getSystemService(NotificationManager::class.java)
         nm.createNotificationChannel(NotificationChannel("c", "Клодик", NotificationManager.IMPORTANCE_MIN))
@@ -74,7 +74,7 @@ class BubbleService : Service() {
         if (bubble == null) createBubble()
         return START_STICKY
     }
-
+ 
     private fun createBubble() {
         wm = getSystemService(Context.WINDOW_SERVICE) as WindowManager
         val size = dp(60)
@@ -100,7 +100,7 @@ class BubbleService : Service() {
         bubble = v
         wm.addView(v, bp)
     }
-
+ 
     private fun openChat() {
         bubble?.visibility = View.GONE
         if (panel != null) { panel!!.visibility = View.VISIBLE; return }
@@ -138,11 +138,11 @@ class BubbleService : Service() {
         panel = root
         wm.addView(root, lp)
     }
-
+ 
     private fun closeChat() { panel?.visibility = View.GONE; bubble?.visibility = View.VISIBLE }
-
+ 
     private fun addLog(s: String) { logView.append(s); scroll.post { scroll.fullScroll(View.FOCUS_DOWN) } }
-
+ 
     private fun ask(text: String) {
         addLog("Вы: $text\n\nКлодик печатает…\n\n")
         history.put(JSONObject().put("role", "user").put("content", text))
@@ -158,26 +158,55 @@ class BubbleService : Service() {
             }
         }
     }
-
-    private fun call(key: String): String {
-        val body = JSONObject()
-            .put("model", "claude-sonnet-5-5")
-            .put("max_tokens", 1000)
-            .put("system", "Ты Клодик — маленький дружелюбный помощник, живущий на экране телефона. Отвечай коротко и по-русски, если не просят иначе.")
-            .put("messages", history)
-        val c = URL("https://api.anthropic.com/v1/messages").openConnection() as HttpURLConnection
+ 
+    private val sys = "Ты Клодик — маленький дружелюбный помощник, живущий на экране телефона. Отвечай коротко и по-русски, если не просят иначе."
+ 
+    private fun post(url: String, headers: Map<String, String>, body: JSONObject): JSONObject {
+        val c = URL(url).openConnection() as HttpURLConnection
         c.requestMethod = "POST"; c.doOutput = true
         c.connectTimeout = 15000; c.readTimeout = 60000
         c.setRequestProperty("content-type", "application/json")
-        c.setRequestProperty("x-api-key", key)
-        c.setRequestProperty("anthropic-version", "2023-06-01")
+        headers.forEach { (k, v) -> c.setRequestProperty(k, v) }
         c.outputStream.use { it.write(body.toString().toByteArray()) }
         val code = c.responseCode
         val s = (if (code in 200..299) c.inputStream else c.errorStream).bufferedReader().readText()
-        if (code !in 200..299) throw Exception("$code ${JSONObject(s).optJSONObject("error")?.optString("message") ?: s}")
-        return JSONObject(s).getJSONArray("content").getJSONObject(0).getString("text")
+        if (code !in 200..299) {
+            val msg = try { JSONObject(s).getJSONObject("error").getString("message") } catch (e: Exception) { s.take(200) }
+            throw Exception("$code $msg")
+        }
+        return JSONObject(s)
     }
-
+ 
+    private fun call(key: String): String {
+        if (key.isEmpty()) throw Exception("не введён API-ключ")
+        if (key.startsWith("AIza")) {
+            // Google Gemini (есть бесплатный уровень)
+            val contents = JSONArray()
+            for (i in 0 until history.length()) {
+                val m = history.getJSONObject(i)
+                val role = if (m.getString("role") == "assistant") "model" else "user"
+                contents.put(JSONObject().put("role", role)
+                    .put("parts", JSONArray().put(JSONObject().put("text", m.getString("content")))))
+            }
+            val body = JSONObject()
+                .put("system_instruction", JSONObject().put("parts", JSONArray().put(JSONObject().put("text", sys))))
+                .put("contents", contents)
+            val r = post("https://generativelanguage.googleapis.com/v1beta/models/gemini-flash-latest:generateContent",
+                mapOf("x-goog-api-key" to key), body)
+            return r.getJSONArray("candidates").getJSONObject(0).getJSONObject("content")
+                .getJSONArray("parts").getJSONObject(0).getString("text")
+        }
+        // Anthropic (Claude)
+        val body = JSONObject()
+            .put("model", "claude-sonnet-5-5")
+            .put("max_tokens", 1000)
+            .put("system", sys)
+            .put("messages", history)
+        val r = post("https://api.anthropic.com/v1/messages",
+            mapOf("x-api-key" to key, "anthropic-version" to "2023-06-01"), body)
+        return r.getJSONArray("content").getJSONObject(0).getString("text")
+    }
+ 
     override fun onDestroy() {
         bubble?.let { wm.removeView(it) }
         panel?.let { wm.removeView(it) }
@@ -185,3 +214,4 @@ class BubbleService : Service() {
         super.onDestroy()
     }
 }
+ 
