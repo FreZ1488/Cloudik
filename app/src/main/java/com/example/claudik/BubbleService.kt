@@ -179,7 +179,7 @@ class BubbleService : Service() {
  
     private fun call(key: String): String {
         if (key.isEmpty()) throw Exception("не введён API-ключ")
-        if (key.startsWith("AIza")) {
+         if (!key.startsWith("sk-ant")) {
             // Google Gemini (есть бесплатный уровень)
             val contents = JSONArray()
             for (i in 0 until history.length()) {
