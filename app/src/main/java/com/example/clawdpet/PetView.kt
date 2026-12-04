@@ -31,6 +31,7 @@ interface PetHost {
     fun screenW(): Int
     fun screenH(): Int
     fun savePos()
+    fun openChat()
 }
 
 class PetView(
@@ -394,6 +395,7 @@ class PetView(
             spit()
             return
         }
+        host.openChat()
         val now = System.currentTimeMillis()
         taps.removeAll { now - it > 3000 }
         taps.add(now)
@@ -564,4 +566,443 @@ class PetView(
             val impact = vy
             if (impact > 650f * dens && now - lastLandSay > 3000) {
                 say(pick("land_hard"))
-            
+                lastLandSay = now
+            }
+            vy = if (impact > 350f * dens) -impact * 0.3f else 0f
+            onFloor = true
+            vx -= vx * min(1f, 5f * dt)
+        }
+        push()
+    }
+
+    private fun step() {
+        t++
+        val now = System.currentTimeMillis()
+
+        if (speech != null && now > speechUntil) speech = null
+
+        if (blink > 0) {
+            blink--
+        } else if (--nextBlink <= 0) {
+            blink = 4
+            nextBlink = Random.nextInt(60, 150)
+        }
+
+        if (hopH > 0f || hopV > 0f) {
+            hopH += hopV * dt
+            hopV -= 360f * dens * dt
+            if (hopH <= 0f) {
+                hopH = 0f
+                hopV = 0f
+            }
+        }
+
+        val pit = particles.iterator()
+        while (pit.hasNext()) {
+            val p = pit.next()
+            p.y += p.vy * dt
+            p.life--
+            if (p.life <= 0) pit.remove()
+        }
+
+        val fit = flying.iterator()
+        while (fit.hasNext()) {
+            val f = fit.next()
+            f.vy += 900f * dens * dt
+            f.x += f.vx * dt
+            f.y += f.vy * dt
+            f.life--
+            if (f.life <= 0) fit.remove()
+        }
+
+        for (f in foods) {
+            if (!f.landed) {
+                f.vy += 900f * dens * dt
+                f.y += f.vy * dt
+                if (f.y >= groundY - itemSize) {
+                    f.y = groundY - itemSize
+                    f.landed = true
+                }
+            } else if (f === eatFood) {
+                f.x += (viewW / 2f - f.x) * 0.06f
+            }
+        }
+
+        if (poopAt != 0L && now >= poopAt) {
+            poopAt = 0L
+            stomach = 0
+            if (spr.canPoop && poops.size < 3) {
+                val cx = (if (Random.nextBoolean()) sideInset / 2f else viewW - sideInset / 2f) +
+                    Random.nextInt(-6, 7) * dens
+                poops.add(Poop(cx))
+            }
+            say(pick(if (spr.canPoop) "poop" else "full"))
+        }
+
+        if (now > nextBattery) {
+            nextBattery = now + 15000
+            checkBattery()
+        }
+
+        val speed = sqrt(vx * vx + vy * vy)
+
+        when (mood) {
+            Mood.IDLE -> {
+                if (now - lastActive > SLEEP_MS) {
+                    mood = Mood.SLEEP
+                    say(pick("sleepy"))
+                } else {
+                    val f = foods.firstOrNull { it.landed }
+                    if (f != null && (onFloor || !gravityOn) && hopH == 0f) {
+                        eatFood = f
+                        eatTimer = 36
+                        leanDir = if (f.x < viewW / 2f) -1 else 1
+                        mood = Mood.EAT
+                    } else {
+                        if (now > nextPhrase) {
+                            say(idlePhrase())
+                            nextPhrase = now + Random.nextLong(9000, 18000)
+                        }
+                        if (onFloor && abs(vx) > 120f * dens && now > nextSlideSay) {
+                            say(pick("slide"))
+                            nextSlideSay = now + 6000
+                        }
+                        if (now > nextWander && (onFloor || !gravityOn)) startWalk()
+                    }
+                }
+            }
+            Mood.SLEEP -> if (t % 38 == 0) spawnZ()
+            Mood.PET -> if (t % 21 == 0) spawnHeart()
+            Mood.WALK -> {
+                val dx = walkTarget - fx
+                if (abs(dx) <= 3f * dens || (gravityOn && !onFloor)) {
+                    mood = Mood.IDLE
+                    nextWander = now + Random.nextLong(12000, 30000)
+                    host.savePos()
+                } else {
+                    vx = (if (dx > 0) 1 else -1) * 90f * dens
+                }
+            }
+            Mood.EAT -> {
+                eatTimer--
+                if (eatTimer <= 0) {
+                    eatFood?.let { foods.remove(it) }
+                    eatFood = null
+                    stomach++
+                    say(pick("eat"))
+                    if (stomach >= 5) poopAt = now + 1800
+                    mood = Mood.IDLE
+                }
+            }
+            Mood.SPIN -> {
+                if (now > spinUntil) {
+                    mood = Mood.IDLE
+                    spin = 0f
+                    say(pick("dizzy"), 3000)
+                    lastActive = now
+                }
+            }
+            Mood.HANG -> {
+                if (t % 120 == 0) say(pick("hang"))
+            }
+            Mood.DRAG -> {}
+        }
+
+        physics(now)
+
+        val tumble = mood == Mood.SPIN ||
+            (!onFloor && speed > 1000f * dens && mood != Mood.HANG && mood != Mood.DRAG)
+        spin = if (tumble) (spin + 540f * dt) % 360f else 0f
+    }
+
+    // ---------- касания ----------
+
+    private fun hitPoop(x: Float, y: Float): Poop? {
+        val cell = px * 0.4f
+        val half = 4.5f * cell + 10 * dens
+        return poops.firstOrNull {
+            abs(x - it.cx) < half && y > groundY - 7 * cell - 10 * dens && y < groundY + bottomPad
+        }
+    }
+
+    override fun onTouchEvent(ev: MotionEvent): Boolean {
+        val action = ev.actionMasked
+        if (action == MotionEvent.ACTION_DOWN) {
+            val pp = hitPoop(ev.x, ev.y)
+            if (pp != null) {
+                poops.remove(pp)
+                say(pick("poop_clean"))
+                lastActive = System.currentTimeMillis()
+                consumed = true
+                return true
+            }
+            consumed = false
+        }
+        if (consumed) {
+            if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) consumed = false
+            return true
+        }
+
+        gd.onTouchEvent(ev)
+        val minX = -sideInset.toFloat()
+        val minY = (-topPad + statusH).toFloat()
+        val maxX = (host.screenW() - viewW + sideInset).toFloat()
+        val maxY = (host.screenH() - viewH + bottomPad).toFloat()
+
+        when (action) {
+            MotionEvent.ACTION_DOWN -> {
+                wake()
+                downX = ev.rawX
+                downY = ev.rawY
+                lastX = ev.rawX
+                val p = host.pos()
+                fx = p[0].toFloat()
+                fy = p[1].toFloat()
+                startX = fx
+                startY = fy
+                vx = 0f
+                vy = 0f
+                dragging = false
+                petting = false
+                dir = 0
+                strokes = 0
+                hist.clear()
+            }
+            MotionEvent.ACTION_MOVE -> {
+                if (petting) {
+                    val dx = ev.rawX - lastX
+                    val d = if (dx > 4 * dens) 1 else if (dx < -4 * dens) -1 else 0
+                    if (d != 0) {
+                        if (dir != 0 && d != dir) {
+                            strokes++
+                            if (strokes % 2 == 0) spawnHeart()
+                        }
+                        dir = d
+                        lastX = ev.rawX
+                    }
+                } else {
+                    if (!dragging &&
+                        (abs(ev.rawX - downX) > slop || abs(ev.rawY - downY) > slop)
+                    ) {
+                        dragging = true
+                        mood = Mood.DRAG
+                        say(pick("drag"), 3000)
+                    }
+                    if (dragging) {
+                        fx = (startX + (ev.rawX - downX)).coerceIn(minX, max(minX, maxX))
+                        fy = (startY + (ev.rawY - downY)).coerceIn(minY, max(minY, maxY))
+                        push()
+                        val now = System.currentTimeMillis()
+                        hist.add(doubleArrayOf(now.toDouble(), fx.toDouble(), fy.toDouble()))
+                        while (hist.size > 2 && now - hist[0][0] > 120) hist.removeAt(0)
+                    }
+                }
+            }
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                if (dragging) {
+                    host.savePos()
+                    var svx = 0f
+                    var svy = 0f
+                    val now = System.currentTimeMillis()
+                    if (hist.size >= 2) {
+                        val first = hist[0]
+                        val last = hist[hist.size - 1]
+                        val span = (last[0] - first[0]) / 1000.0
+                        if (span > 0.01 && now - last[0] < 80) {
+                            svx = ((last[1] - first[1]) / span).toFloat().coerceIn(-3500f, 3500f)
+                            svy = ((last[2] - first[2]) / span).toFloat().coerceIn(-3500f, 3500f)
+                        }
+                    }
+                    vx = svx
+                    vy = svy
+                    mood = Mood.IDLE
+                    if (sqrt(svx * svx + svy * svy) / dens > 600f) {
+                        say(pick("throw"))
+                    } else {
+                        say(pick("drop"))
+                    }
+                }
+                if (petting) mood = Mood.IDLE
+                dragging = false
+                petting = false
+                lastActive = System.currentTimeMillis()
+            }
+        }
+        return true
+    }
+
+    // ---------- рисование ----------
+
+    private fun cellC(c: Canvas, x0: Float, y0: Float, col: Int, row: Int, color: Int) {
+        spritePaint.color = color
+        c.drawRect(x0 + col * px, y0 + row * px, x0 + (col + 1) * px, y0 + (row + 1) * px, spritePaint)
+    }
+
+    private fun drawFood(c: Canvas, cx: Float, top: Float, color: Int, scale: Float, alpha: Int) {
+        val s = itemSize * scale
+        if (spr.foodStyle == 1) {
+            val w = s * 1.3f
+            val h = s * 0.7f
+            val l = cx - w / 2f
+            val tp = top + itemSize - h
+            foodPaint.color = 0xFFFFF3E0.toInt()
+            foodPaint.alpha = alpha
+            rect.set(l, tp, l + w, tp + h)
+            c.drawRoundRect(rect, h * 0.2f, h * 0.2f, foodPaint)
+            foodPaint.color = 0xFFF2B5B5.toInt()
+            foodPaint.alpha = alpha
+            c.drawRect(l, tp + h * 0.38f, l + w, tp + h * 0.64f, foodPaint)
+            foodPaint.color = 0xFFB9794A.toInt()
+            foodPaint.alpha = alpha
+            c.drawRect(l + h * 0.1f, tp, l + w - h * 0.1f, tp + h * 0.18f, foodPaint)
+            return
+        }
+        val l = cx - s / 2f
+        val tp = top + (itemSize - s)
+        foodPaint.color = color
+        foodPaint.alpha = alpha
+        rect.set(l, tp, l + s, tp + s)
+        c.drawRoundRect(rect, s * 0.25f, s * 0.25f, foodPaint)
+        foodPaint.color = 0xFFFFFFFF.toInt()
+        foodPaint.alpha = alpha / 3
+        rect.set(l + s * 0.2f, tp + s * 0.2f, l + s * 0.8f, tp + s * 0.45f)
+        c.drawRoundRect(rect, s * 0.1f, s * 0.1f, foodPaint)
+    }
+
+    private fun drawPoop(c: Canvas, cx: Float) {
+        val cs = px * 0.4f
+        val left = cx - 4.5f * cs
+        val top = groundY - 7 * cs
+        for (r in POOP.indices) for (col in POOP[r].indices) {
+            val colr = when (POOP[r][col]) {
+                'X' -> 0xFF8A5A33.toInt()
+                'o' -> 0xFFB27D4E.toInt()
+                'w' -> 0xFFFFFFFF.toInt()
+                'k' -> 0xFF1A1A1A.toInt()
+                else -> 0
+            }
+            if (colr == 0) continue
+            poopPaint.color = colr
+            c.drawRect(left + col * cs, top + r * cs, left + (col + 1) * cs, top + (r + 1) * cs, poopPaint)
+        }
+    }
+
+    override fun onDraw(c: Canvas) {
+        val lean = if (mood == Mood.EAT) leanDir * px * (if ((t / 4) % 2 == 0) 1 else 2) else 0
+        val x0 = ((viewW - petW) / 2 + lean).toFloat()
+
+        // тень
+        val k = 1f - min(hopH / (20f * dens), 1f) * 0.6f
+        shadow.alpha = (60 * k).toInt()
+        c.drawOval(x0 + petW * 0.1f, groundY - px * 0.2f, x0 + petW * 0.9f, groundY + px * 0.8f, shadow)
+
+        // кучки и еда
+        for (p in poops) drawPoop(c, p.cx)
+        for (f in foods) {
+            val sc = if (f === eatFood) max(0.15f, eatTimer / 36f) else 1f
+            drawFood(c, f.x, f.y, f.color, sc, 255)
+        }
+
+        // питомец
+        val bob = if (mood == Mood.SLEEP && (t / 22) % 2 == 1) px / 2f else 0f
+        val y0 = topPad - hopH + bob
+        val eyesShut = mood == Mood.SLEEP || mood == Mood.PET || blink > 0
+        c.save()
+        if (spin != 0f) c.rotate(spin, x0 + petW / 2f, y0 + petH / 2f)
+        for (r in spr.body.indices) {
+            val row = spr.body[r]
+            for (col in row.indices) {
+                val ch = row[col]
+                if (ch == '.') continue
+                if (ch == spr.eyeChar) {
+                    if (eyesShut && spr.thinEyes) {
+                        cellC(c, x0, y0, col, r, spr.color(spr.eyeBaseChar))
+                        spritePaint.color = spr.color(spr.eyeChar)
+                        c.drawRect(
+                            x0 + col * px, y0 + r * px + px * 0.6f,
+                            x0 + (col + 1) * px, y0 + r * px + px * 0.85f, spritePaint
+                        )
+                    } else if (eyesShut && r == spr.eyeTopRow) {
+                        cellC(c, x0, y0, col, r, spr.color(spr.eyeBaseChar))
+                    } else {
+                        cellC(c, x0, y0, col, r, spr.color(spr.eyeChar))
+                    }
+                } else {
+                    cellC(c, x0, y0, col, r, spr.color(ch))
+                }
+            }
+        }
+        if (mood == Mood.HANG) {
+            for (h in spr.hangCells) cellC(c, x0, y0, h.first, h.second, spr.color(h.third))
+        }
+        if (mood == Mood.PET) {
+            for (h in spr.cheeks) cellC(c, x0, y0, h.first, h.second, spr.cheekColor)
+        }
+        if (mood == Mood.EAT) {
+            for (h in spr.eatClosed) cellC(c, x0, y0, h.first, h.second, spr.mouthColor)
+            if ((t / 4) % 2 == 0) {
+                for (h in spr.eatOpen) cellC(c, x0, y0, h.first, h.second, spr.mouthColor)
+            }
+        }
+        val flail = !onFloor && gravityOn && mood != Mood.HANG && mood != Mood.DRAG
+        val alt = (mood == Mood.WALK && (t / 6) % 2 == 1) ||
+            (mood == Mood.DRAG && (t / 4) % 2 == 1) ||
+            (flail && (t / 3) % 2 == 1) ||
+            (mood == Mood.HANG && (t / 10) % 2 == 1)
+        val legsRows = if (alt) spr.legsB else spr.legsA
+        for (r in legsRows.indices) {
+            val row = legsRows[r]
+            for (col in row.indices) {
+                val ch = row[col]
+                if (ch != '.') cellC(c, x0, y0, col, spr.body.size + r, spr.color(ch))
+            }
+        }
+        c.restore()
+
+        // летящая еда
+        for (f in flying) drawFood(c, f.x, f.y, f.color, 0.8f, min(255, f.life * 10))
+
+        // частицы
+        for (p in particles) {
+            if (p.heart) {
+                heartPaint.alpha = min(255, p.life * 8)
+                val s = px * 0.45f
+                for (r in HEART.indices) for (col in HEART[r].indices) {
+                    if (HEART[r][col] == 'X') {
+                        c.drawRect(p.x + col * s, p.y + r * s, p.x + (col + 1) * s, p.y + (r + 1) * s, heartPaint)
+                    }
+                }
+            } else {
+                zPaint.alpha = min(255, p.life * 6)
+                zPaint.textSize = (10f + (68 - p.life) * 0.1f) * dens
+                c.drawText("z", p.x, p.y, zPaint)
+            }
+        }
+
+        // реплика
+        val s = speech
+        if (s != null && mood != Mood.HANG) {
+            textPaint.textSize = 13f * dens
+            while (textPaint.measureText(s) > viewW - 16 * dens && textPaint.textSize > 8 * dens) {
+                textPaint.textSize = textPaint.textSize - 1f
+            }
+            val tw = textPaint.measureText(s)
+            val padX = 8 * dens
+            val padY = 6 * dens
+            val h = textPaint.textSize + padY * 2
+            val bottom = topPad - 6 * dens
+            val top = bottom - h
+            val left = (viewW - tw) / 2f - padX
+            rect.set(left, top, left + tw + padX * 2, bottom)
+            c.drawRoundRect(rect, 8 * dens, 8 * dens, bubble)
+            val cx = viewW / 2f
+            tail.reset()
+            tail.moveTo(cx - 4 * dens, bottom - 1)
+            tail.lineTo(cx + 4 * dens, bottom - 1)
+            tail.lineTo(cx, bottom + 5 * dens)
+            tail.close()
+            c.drawPath(tail, bubble)
+            c.drawText(s, cx, top + padY - textPaint.ascent(), textPaint)
+        }
+    }
+}
